@@ -390,6 +390,88 @@ GST_START_TEST (test_flush)
 
 GST_END_TEST;
 
+#define CHECK_ELEMENT_QUERY_POSITION(filesink,format,position)          \
+    G_STMT_START {                                                       \
+      gint64 pos;                                                        \
+      fail_unless (gst_element_query_position (filesink, format, &pos)); \
+      fail_unless_equals_int64 (pos, position);                          \
+    } G_STMT_END
+
+#define PUSH_TIMESTAMPED_BYTES(num_bytes,timestamp,duration)              \
+    G_STMT_START {                                                        \
+      GstBuffer *buf = gst_buffer_new_and_alloc (num_bytes);              \
+      gst_buffer_memset (buf, 0, 0xaa, num_bytes);                        \
+      GST_BUFFER_PTS (buf) = timestamp;                                   \
+      GST_BUFFER_DTS (buf) = timestamp;                                   \
+      GST_BUFFER_DURATION (buf) = duration;                               \
+      fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK); \
+    } G_STMT_END
+
+/* The element position query in BYTES should report the write position,
+ * like the sink pad query does, also when the buffers carry timestamps as
+ * muxer output does. */
+GST_START_TEST (test_element_query_position)
+{
+  GstElement *filesink;
+  gchar *tmp_fn;
+  GstSegment segment;
+
+  tmp_fn = create_temporary_file ();
+  if (tmp_fn == NULL)
+    return;
+  filesink = setup_filesink ();
+
+  sync_buffers = FALSE;
+
+  GST_LOG ("using temp file '%s'", tmp_fn);
+  g_object_set (filesink, "location", tmp_fn, NULL);
+
+  fail_unless_equals_int (gst_element_set_state (filesink, GST_STATE_PLAYING),
+      GST_STATE_CHANGE_ASYNC);
+
+  fail_unless (gst_pad_push_event (mysrcpad,
+          gst_event_new_stream_start ("test")));
+
+  gst_segment_init (&segment, GST_FORMAT_BYTES);
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  /* timestamped buffers */
+  PUSH_TIMESTAMPED_BYTES (100, 0, GST_SECOND);
+  CHECK_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 100);
+  CHECK_ELEMENT_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 100);
+
+  PUSH_TIMESTAMPED_BYTES (50, GST_SECOND, GST_SECOND);
+  CHECK_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 150);
+  CHECK_ELEMENT_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 150);
+
+  /* a buffer without timestamps, e.g. a header */
+  PUSH_BYTES (10);
+  CHECK_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 160);
+  CHECK_ELEMENT_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 160);
+
+  /* seek back and rewrite a header, like mp4mux does at EOS */
+  segment.start = 32;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  PUSH_BYTES (16);
+  CHECK_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 48);
+  CHECK_ELEMENT_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 48);
+
+  /* the position is still reported after EOS */
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+  CHECK_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 48);
+  CHECK_ELEMENT_QUERY_POSITION (filesink, GST_FORMAT_BYTES, 48);
+
+  fail_unless_equals_int (gst_element_set_state (filesink, GST_STATE_NULL),
+      GST_STATE_CHANGE_SUCCESS);
+
+  cleanup_filesink (filesink);
+
+  g_remove (tmp_fn);
+  g_free (tmp_fn);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_coverage)
 {
   GstElement *filesink;
@@ -585,6 +667,7 @@ filesink_suite (void)
   tcase_add_test (tc_chain, test_uri_interface);
   tcase_add_test (tc_chain, test_seeking);
   tcase_add_test (tc_chain, test_flush);
+  tcase_add_test (tc_chain, test_element_query_position);
   tcase_add_test (tc_chain, test_buffered_write_17_1);
   tcase_add_test (tc_chain, test_buffered_write_9_2);
   tcase_add_test (tc_chain, test_buffered_write_6_3);
